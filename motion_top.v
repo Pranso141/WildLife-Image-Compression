@@ -32,7 +32,7 @@ module motion_top (
     // =====================================================
     // Stage 0: RGB → Grayscale
     // =====================================================
-
+    assign stored_harsh[0] = 0;
     wire [7:0] gray_pixel;
 
 parameter HISTORY_DEPTH = 16; // Number of previous frames to remember
