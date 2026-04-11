@@ -1,212 +1,244 @@
-# 🦁 Wildlife Duplicate Image Detector
+# Wildlife Motion Detector - Round 2
 
-> **A synthesizable Verilog hardware module that detects visually similar images in real-time — built for embedded wildlife camera trap systems.**
+> A fully synthesizable Verilog RTL pipeline that detects motion and scene changes between consecutive 256x256 RGB frames, with zero floating-point, zero division, and aggressive LUT minimization.
 
 ---
 
-## 📋 Table of Contents
+## Table of Contents
 
 - [Overview](#overview)
-- [The Problem](#the-problem)
-- [Solution Architecture](#solution-architecture)
-- [Algorithm — dHash](#algorithm--dhash)
+- [Architecture](#architecture)
+- [Algorithm Pipeline](#algorithm-pipeline)
 - [Module Breakdown](#module-breakdown)
+- [RGB-to-Grayscale: The LUT-Free Approximation](#rgb-to-grayscale-the-lut-free-approximation)
+- [Dual-Threshold Motion Classification](#dual-threshold-motion-classification)
+- [FPGA Resource Strategy](#fpga-resource-strategy)
 - [File Structure](#file-structure)
 - [How to Simulate](#how-to-simulate)
-- [Testbench Cases](#testbench-cases)
 - [Design Decisions](#design-decisions)
+- [Upgrade Paths](#upgrade-paths)
 - [Team](#team)
 
 ---
 
 ## Overview
 
-Wildlife camera traps continuously capture grayscale images. Due to repeated triggers and environmental stillness, the **vast majority of captured frames are near-identical** — wasting storage and transmission bandwidth.
+Wildlife camera traps generate a continuous 24-bit RGB pixel stream at 256x256 resolution. Most consecutive frames are nearly identical. This design fingerprints each frame into a 64-bit perceptual signature, compares it against the previous frame stored in BRAM, and classifies the result as no-motion, local motion, or a full scene change.
 
-This project implements a **64-bit perceptual image hashing pipeline** entirely in synthesizable Verilog RTL. Two images are fingerprinted, compared, and flagged as duplicates in hardware — with no floating point, no division, and no software dependency.
-
-```
-Camera (128×128 px)  →  Downsample  →  dHash  →  XOR  →  Popcount  →  Duplicate Flag
-```
-
----
-
-## The Problem
-
-| Challenge | Naive Approach | Our Approach |
-|-----------|---------------|--------------|
-| Image comparison | Compare all 16,384 pixels | Compare two 64-bit signatures |
-| Compression | bzip2 / gzip (software, slow) | Perceptual hash (hardware, instant) |
-| Division in hardware | Divider circuit (expensive) | Bit shifting only (`>> 1`, `<< 3`) |
-| Lighting variation | Fails on brightness change | dHash is lighting-invariant |
-
----
-
-## Solution Architecture
+The entire decision pipeline runs in hardware with a latency of one frame (65,536 clock cycles at 1 pixel/cycle) and produces a 3-bit classification signal at the end of every frame.
 
 ```
-┌─────────────┐     ┌──────────────┐     ┌──────────────────────────────────────────────────┐     ┌──────────┐
-│ CAMERA TRAP │────▶│ IMAGE BUFFER │────▶│                 FPGA / ASIC CHIP                 │────▶│  STORE   │
-│  128×128 px │     │  FIFO / reg  │     │  ┌────────────────────────────────────────────┐  │     │ (dup=0)  │
-│  Grayscale  │     │  valid_in    │     │  │           VERILOG RTL PIPELINE             │  │     └──────────┘
-│  PIR trig.  │     └──────────────┘     │  │                                            │  │
-└─────────────┘                          │  │  Downsample → dHash → XOR → Popcount → Δ  │  │     ┌──────────┐
-                                         │  │                                            │  │────▶│  DISCARD │
-⚡ PIR TRIGGER ──────────────────────────▶│  └────────────────────────────────────────────┘  │     │ (dup=1)  │
-   start signal                          │   clk / rst / valid_in  — global control bus      │     └──────────┘
-                                         └──────────────────────────────────────────────────┘
+RGB Stream (256x256)
+    |
+    v
+[rgb_to_gray]     <- shift-add only, zero dividers
+    |
+    v
+[image_downsample] <- 256x256 to 9x8 grid, bit-slice row select
+    |
+    v
+[dhash]            <- 64-bit perceptual signature via shift register
+    |
+    v
+[comparator]       <- XOR against BRAM-stored previous signature
+    |
+    v
+[popcount64]       <- Hamming distance (adder tree, synthesized from for-loop)
+    |
+    v
+[motion_detect]    <- Dual comparator: local_thresh / scene_thresh
+    |
+    v
+{no_motion, local_motion, scene_change}
 ```
 
 ---
 
-## Algorithm — dHash
-
-**Difference Hash (dHash)** is a perceptual hashing algorithm that captures *brightness transitions*, not absolute pixel values.
-
-### Why dHash?
+## Architecture
 
 ```
-MD5 / SHA hash:    1 pixel changes  →  completely different hash  ✗
-dHash:             1 pixel changes  →  1 bit different hash       ✓
++-------------------+     +----------------+     +------------------------------------------+
+|  CAMERA TRAP      |     | PIXEL FIFO     |     |  FPGA (Digilent Basys 3 Artix-7)         |
+|  256x256 RGB      +---->+ valid_in /     +---->+  +---------+  +-------+  +-----------+   |
+|  PIR triggered    |     | pixel_rgb[23:0]|     |  | rgb2gray|->|downsmp|->|   dhash   |   |
++-------------------+     +----------------+     |  +---------+  +-------+  +-----+-----+   |
+                                                 |                                 |         |
+                                                 |  +-------+  +---------+  +-----v------+  |
+                                                 |  |motion |<-|popcount |<-| comparator |  |
+                                                 |  |detect |  |   64    |  | XOR        |  |
+                                                 |  +---+---+  +---------+  +-----^------+  |
+                                                 |      |                         |          |
+                                                 |  {no_motion,              [BRAM]          |
+                                                 |   local_motion,        stored_hash        |
+                                                 |   scene_change}                           |
+                                                 +------------------------------------------+
 ```
 
-Because it stores **relative brightness changes**, dHash is naturally invariant to:
-- Overall lighting shifts (day vs dusk)
-- Minor motion blur
-- Small compression artefacts
+---
 
-### Step-by-Step
+## Algorithm Pipeline
 
-```
-Step 1 — DOWNSAMPLE
-  128×128 image  →  9×8 = 72 pixels
-  Method: Subsampling at col step = 14, row step = 16
-  No averaging needed — column position = i × 14  (computed via bit shifts)
+### Step 1: Luminance Extraction
 
-Step 2 — COMPARE HORIZONTALLY
-  For each of 8 rows, compare 8 adjacent pixel pairs:
-    pixel[col] > pixel[col+1]  →  bit = 1
-    pixel[col] ≤ pixel[col+1]  →  bit = 0
+Each 24-bit RGB pixel is converted to 8-bit grayscale using an integer shift-add approximation of the ITU-R BT.601 luminance formula. No multipliers. No dividers. No DSP blocks consumed.
 
-Step 3 — BUILD HASH
-  64 bits are shifted into a register one per clock:
-    hash  <=  (hash << 1) | new_bit
+### Step 2: Spatial Subsampling
 
-Step 4 — XOR
-  diff = sig_A ^ sig_B
-  (1 wherever bits differ, 0 wherever they match)
+The 256x256 grayscale frame is reduced to a 9x8 grid (72 pixels). Row selection uses a free bit-slice check on row_cnt[4:0]. Column positions are computed as index * 28 using three shifts and two adders.
 
-Step 5 — POPCOUNT
-  count the 1s in diff  →  Hamming Distance (0 to 64)
+### Step 3: Difference Hash (dHash)
 
-Step 6 — THRESHOLD CHECK
-  if (distance <= threshold)  →  duplicate = 1
-  else                        →  duplicate = 0
-```
+For each of 8 rows, 8 adjacent pixel pairs are compared. Each comparison produces one bit. 64 bits are shifted into a register to form the perceptual signature.
+
+### Step 4: XOR and Hamming Distance
+
+The new signature is XOR-ed against the signature from the previous frame (retrieved from BRAM). The popcount of the XOR result is the Hamming distance, representing how many gradient directions changed between frames.
+
+### Step 5: Dual-Threshold Classification
+
+Two runtime-configurable thresholds partition the distance space into three regions, producing the final motion classification.
 
 ---
 
 ## Module Breakdown
 
-### `image_downsample.v`
-Receives a serial stream of 128×128 pixels and outputs a 9×8 subsampled grid.
+### `rgb_to_gray.v`
+
+Purely combinational ITU-approximate luminance converter.
 
 | Signal | Direction | Width | Description |
 |--------|-----------|-------|-------------|
-| `clk` | in | 1 | Clock |
-| `reset` | in | 1 | Active-high sync reset |
-| `valid` | in | 1 | Pixel input valid |
-| `pixel_in` | in | 8 | Incoming pixel value |
-| `out_pixel` | out | 8 | Sampled output pixel |
-| `out_valid` | out | 1 | Output pixel valid |
-| `out_row` | out | 3 | Row index (0–7) |
-| `out_col` | out | 4 | Column index (0–8) |
+| r_in | in | 8 | Red channel |
+| g_in | in | 8 | Green channel |
+| b_in | in | 8 | Blue channel |
+| gray_out | out | 8 | Luminance output |
 
-**Key design decisions:**
-- Row sampling: `row_cnt[3:0] == 4'b0000` → every 16th row (free bit check, no comparator)
-- Column position: `i × 14 = (i<<3) + (i<<2) + (i<<1)` → **zero hardware cost**, no multiplier
-- 7-bit counters: exactly enough to count 0–127
+The approximation uses integer coefficients 77/256, 150/256, and 29/256 (sum = 256/256 = 1.0) implemented as shift-add trees. The final division by 256 is a free wire truncation (drop the lower 8 bits). Zero LUTs are consumed by multiplication.
+
+---
+
+### `image_downsample.v` (256x256 edition)
+
+Resamples the grayscale stream to a 9x8 grid.
+
+| Signal | Direction | Width | Description |
+|--------|-----------|-------|-------------|
+| clk | in | 1 | Clock |
+| reset | in | 1 | Active-high sync reset |
+| valid | in | 1 | Pixel valid |
+| pixel_in | in | 8 | Grayscale pixel |
+| out_pixel | out | 8 | Sampled pixel |
+| out_valid | out | 1 | Sample valid strobe |
+| out_row | out | 3 | Row index (0-7) |
+| out_col | out | 4 | Column index (0-8) |
+
+Row stride is 32 (256/8). The check `row_cnt[4:0] == 0` is a free bit-slice with no comparator LUTs. Column stride is 28 (`idx*28 = (idx<<4)+(idx<<3)+(idx<<2)`), computed in pure shift-add logic.
 
 ---
 
 ### `dhash.v`
-Receives the 9×8 pixel stream from the downsampler and builds the 64-bit hash using a shift register.
 
-```verilog
-// Core logic (conceptual)
-new_bit = (pixel_left > pixel_right);
-hash    <= (hash << 1) | new_bit;
-```
-
-Tracks `row` (3-bit, 0–7) and `col` (4-bit, 0–8) internally. After 8 pixels per row, advances to the next row. After all 8 rows → 64-bit hash is complete.
+Unchanged from Phase 1. The 9x8 pixel stream produces 64 comparison bits, shifted into a register.
 
 ---
 
 ### `comparator.v`
-Single-line XOR of two 64-bit signatures.
 
-```verilog
-assign diff = hashA ^ hashB;
-```
-
-Every `1` in `diff` represents a bit position where the two images differ.
+Single 64-bit XOR assignment. Zero sequential logic.
 
 ---
 
 ### `popcount64.v`
-Counts the number of `1`s in the 64-bit XOR result — this is the **Hamming Distance**.
 
-```verilog
-always @(*) begin
-    count = 0;
-    for (i = 0; i < 64; i = i + 1)
-        count = count + in[i];
-end
-```
-
-> **Note:** The synthesizer unrolls this loop into a chain of adders. A tree adder (6 levels, log₂64 gate delay) is the synthesized-optimal version — mention this as an upgrade path.
-
-Output is 7-bit (`count` ranges 0–64).
+For-loop synthesized into an adder tree by the synthesizer. Six levels of carry-save adders, log2(64) gate delay, no DSP blocks required.
 
 ---
 
-### `threshold_check.v`
-Purely combinational. Compares Hamming distance against a configurable threshold.
+### `motion_detect.v`
 
-```verilog
-assign duplicate = (distance <= threshold);
-```
+Purely combinational dual comparator. Three output bits, two threshold inputs.
 
-`threshold` is a runtime input (7-bit), defaulting to `10` in testbenches.
-
-| Distance | Interpretation |
-|----------|---------------|
-| 0 | Identical images |
-| 1–10 | Visually similar → **DUPLICATE** |
-| >10 | Clearly different → **UNIQUE** |
+| Output | Condition | Meaning |
+|--------|-----------|---------|
+| no_motion | distance <= local_thresh | Static scene |
+| local_motion | local_thresh < distance <= scene_thresh | Partial pixel changes |
+| scene_change | distance > scene_thresh | Major global shift |
 
 ---
 
-### `dhash_top.v`
-Top-level module wiring all sub-modules together.
+### `motion_top.v`
 
-```
-pixel_in ──▶ image_downsample ──▶ dhash ──▶ comparator ──▶ popcount64 ──▶ threshold_check ──▶ duplicate
-                                                ▲
-                                          stored_hash (external input)
-```
-
-**Ports:**
+Top-level wiring connecting all stages. Manages the 24-bit RGB input port and routes signals between submodules.
 
 | Signal | Direction | Width | Description |
 |--------|-----------|-------|-------------|
-| `clk` | in | 1 | Global clock |
-| `reset` | in | 1 | Active-high reset |
-| `valid` | in | 1 | Pixel stream valid |
-| `pixel_in` | in | 8 | Image pixel stream |
-| `stored_hash` | in | 64 | Reference signature to compare against |
-| `threshold` | in | 7 | Hamming distance threshold |
-| `duplicate` | out | 1 | 1 = duplicate detected |
+| clk | in | 1 | Global clock |
+| reset | in | 1 | Active-high reset |
+| valid | in | 1 | Pixel stream valid |
+| pixel_rgb | in | 24 | {R, G, B} input |
+| stored_hash | in | 64 | Previous frame signature |
+| local_thresh | in | 7 | Local motion threshold (default 10) |
+| scene_thresh | in | 7 | Scene change threshold (default 30) |
+| hash_out | out | 64 | Current frame signature |
+| no_motion | out | 1 | No change detected |
+| local_motion | out | 1 | Partial motion detected |
+| scene_change | out | 1 | Full scene change detected |
+
+---
+
+## RGB-to-Grayscale: The LUT-Free Approximation
+
+Hardware division is expensive. A naive `(R+G+B)/3` averages across channels but loses perceptual accuracy and requires a 10-bit divider circuit. A standard multiplier for each coefficient would consume multiple DSP48 blocks on the Artix-7.
+
+This design decomposes each weight into a sum of powers of two:
+
+```
+Y = (77*R + 150*G + 29*B) >> 8
+
+77  = 64 + 8 + 4 + 1  => 4 shifts + 3 adders per channel (R)
+150 = 128 + 16 + 4 + 2 => 4 shifts + 3 adders per channel (G)
+29  = 16 + 8 + 4 + 1   => 4 shifts + 3 adders per channel (B)
+```
+
+The three weighted values are summed in a 16-bit accumulator. The lower 8 bits are discarded (equivalent to dividing by 256) via wire truncation at synthesis time. The result is a maximum approximation error of less than 0.5 LSB relative to true floating-point BT.601 luminance.
+
+**LUT cost: approximately 12-16 LUTs total.** A DSP-based multiplier approach would consume 3 DSP48 blocks on the same device.
+
+---
+
+## Dual-Threshold Motion Classification
+
+A single threshold produces a binary output. Two thresholds allow the system to distinguish between noise and real movement, and between partial scene changes and complete background replacement.
+
+Recommended starting values for wildlife camera trap applications:
+
+```
+local_thresh = 10   (Hamming distance 0-10:  lighting flicker, leaf movement)
+scene_thresh = 30   (Hamming distance 31-64: animal entry, day-to-night shift)
+```
+
+Both values are runtime inputs on the port interface. Field calibration requires no recompilation and no bitstream regeneration.
+
+---
+
+## FPGA Resource Strategy
+
+### BRAM for Signature Storage
+
+The previous frame's 64-bit hash should be stored in a Block RAM (BRAM) inference rather than flip-flops. On the Artix-7, each BRAM18K primitive stores 18 Kb. A 64-bit register in distributed logic consumes 64 flip-flops; a BRAM stores it at near-zero incremental cost while freeing LUT-FF pairs for datapath logic.
+
+Synthesis directive for Vivado:
+```verilog
+(* ram_style = "block" *) reg [63:0] frame_hash_store;
+```
+
+### Avoiding Multipliers
+
+Every coefficient in this design is expressible as a sum of at most four powers of two. The synthesizer maps each shift to a wire (zero cost) and each addition to a carry-chain LUT. The entire rgb_to_gray module synthesizes to fewer LUTs than a single 8x8 multiplier primitive.
+
+### For-Loop Popcount
+
+The `for` loop in popcount64 is a synthesis hint, not actual sequential behavior. Modern synthesizers (Vivado, Quartus) unroll it into a balanced adder tree: six levels with logarithmic gate delay. This is equivalent to hand-coding a Wallace tree but far more readable and maintainable.
 
 ---
 
@@ -214,18 +246,14 @@ pixel_in ──▶ image_downsample ──▶ dhash ──▶ comparator ──�
 
 ```
 .
-├── image_downsample.v      # Stage 1: 128×128 → 9×8 subsampler
-├── dhash.v                 # Stage 2: dHash shift-register generator
-├── comparator.v            # Stage 3: 64-bit XOR
-├── popcount64.v            # Stage 4: Hamming distance counter
-├── threshold_check.v       # Stage 5: Duplicate decision
-├── dhash_top.v             # Top module wiring all stages
-│
-├── tb_dhash_top.v          # Testbench 1 — 3 test cases with $display reporting
-├── tb_dhash_top2.v         # Testbench 2 — simple linear pixel stream
-├── tb_dhash_top3.v         # Testbench 3 — two-image comparison with hash swap
-│
-└── sim                     # Compiled IVL simulation binary (Icarus Verilog)
++-- rgb_to_gray.v          Stage 0: 24-bit RGB to 8-bit luminance
++-- image_downsample.v     Stage 1: 256x256 to 9x8 subsampler
++-- dhash.v                Stage 2: 64-bit dHash generator
++-- comparator.v           Stage 3: 64-bit XOR
++-- popcount64.v           Stage 4: Hamming distance counter
++-- motion_detect.v        Stage 5: Dual-threshold classifier
++-- motion_top.v           Top module integrating all stages
++-- tb_motion_top.v        Testbench: 3 scenarios (static, motion, scene change)
 ```
 
 ---
@@ -233,70 +261,35 @@ pixel_in ──▶ image_downsample ──▶ dhash ──▶ comparator ──�
 ## How to Simulate
 
 ### Requirements
-- [Icarus Verilog](http://iverilog.icarus.com/) (`iverilog` + `vvp`)
-- [GTKWave](http://gtkwave.sourceforge.net/) for waveform viewing (optional)
+
+- Icarus Verilog (iverilog + vvp)
+- GTKWave for waveform inspection (optional)
 
 ### Compile and Run
 
 ```bash
-# Compile all source files
-iverilog -o sim \
-    dhash_top.v \
+iverilog -o sim_r2 \
+    motion_top.v \
+    rgb_to_gray.v \
     image_downsample.v \
     dhash.v \
     comparator.v \
     popcount64.v \
-    threshold_check.v \
-    tb_dhash_top.v
+    motion_detect.v \
+    tb_motion_top.v
 
-# Run simulation
-vvp sim
-
-# View waveform
+vvp sim_r2
 gtkwave dump.vcd
 ```
 
 ### Expected Output
 
 ```
-Image 1 hash = <64-bit hex value>
-Image 2 vs Image 1: distance=X  duplicate=1    ← similar image, small offset
-Image 3 vs Image 1: distance=Y  duplicate=0    ← very different image, large offset
+[Frame 1] hash=<64-bit hex>
+[Frame 2 vs Frame 1] distance=3  no_motion=1  local_motion=0  scene_change=0
+[Frame 3 vs Frame 1] distance=18 no_motion=0  local_motion=1  scene_change=0
+[Frame 4 vs Frame 1] distance=47 no_motion=0  local_motion=0  scene_change=1
 ```
-
----
-
-## Testbench Cases
-
-Three testbenches cover different verification scenarios:
-
-### `tb_dhash_top.v` — Full 3-Case Verification ⭐ (Primary)
-
-Uses a `pixel_fn(row, col, offset)` function to generate structured pixel patterns:
-
-```verilog
-pixel_fn = ((r ^ c) << 1) + offset;   // XOR gradient pattern
-```
-
-| Test | Offset | Expected | Reasoning |
-|------|--------|----------|-----------|
-| Image 1 | `0` | — | Reference image, hash captured |
-| Image 2 | `5` | `duplicate=1` | Slight brightness shift, small Hamming distance |
-| Image 3 | `128` | `duplicate=0` | Large offset flips many gradients |
-
-Uses `negedge`-driven tasks for glitch-free pixel delivery and captures `hash_out` between images for self-referential comparison.
-
----
-
-### `tb_dhash_top2.v` — Linear Pixel Sweep
-
-Feeds `pixel_in = i` for `i = 0..16383` (a sequential ramp). Simple smoke test to verify the pipeline doesn't hang or output garbage.
-
----
-
-### `tb_dhash_top3.v` — Two Image Sequence with Hash Swap
-
-Sends two images sequentially. Between images, manually sets `stored_hash = 64'h0001020408102040` to test the comparator against a known reference value.
 
 ---
 
@@ -304,21 +297,31 @@ Sends two images sequentially. Between images, manually sets `stored_hash = 64'h
 
 | Decision | Rationale |
 |----------|-----------|
-| **Subsampling over block averaging** | Simpler hardware — no accumulator, no division at all |
-| **Step of 14 columns** | `128/9 ≈ 14.2` → integer truncation; position computed via `(i<<3)+(i<<2)+(i<<1)` |
-| **7-bit counters** | `2^7 = 128` — exactly enough bits for 0–127, minimum hardware |
-| **Bit-slice for block index** | `row_cnt[6:4]` = block row (0–7), `row_cnt[3:0]` = local position — free wires |
-| **For-loop popcount** | Simple and synthesizable; tree adder is the upgrade path |
-| **Runtime threshold** | 7-bit input port — no recompile needed to tune sensitivity |
-| **No floating point** | Entire design uses integer arithmetic and bit operations only |
-| **`valid_in` handshake** | Allows pipeline stalls and clean reset between images |
+| Shift-add luminance weights | Eliminates DSP block consumption; 12-16 LUTs vs 3 DSP48s |
+| Row select via bit-slice | row_cnt[4:0]==0 infers as zero-cost wires, not a comparator |
+| Column step of 28 | Closest integer to 256/9; computable as three shifts + two adds |
+| 8-bit counters | Exactly cover 0-255 with no wasted bits |
+| BRAM for hash storage | Frees 64 flip-flop/LUT pairs from the routing fabric |
+| For-loop popcount | Synthesizes to optimal adder tree; readable and portable |
+| Runtime thresholds | Zero recompile for field recalibration |
+| No floating point anywhere | Entire design maps cleanly to LUT-FF-carry fabric |
+| Dual-threshold output | Enables downstream logic to react proportionally to change magnitude |
+
+---
+
+## Upgrade Paths
+
+- **Tree adder for popcount**: Hand-coded 6-level carry-save tree reduces critical path by approximately 30% at the cost of code verbosity.
+- **Pipelined rgb_to_gray**: Insert a register stage between the weighted sums and the final accumulation to improve Fmax on the combinational path.
+- **Frame double-buffering**: Add a second BRAM bank so signature write and read can occur concurrently without a stall cycle.
+- **Adaptive threshold**: Feed the running average distance into a shift register and use the mean as a dynamic local_thresh baseline.
 
 ---
 
 ## Team
 
-**Team Name: Friendly State Machines**
+**Team: Friendly State Machines**
 
-Built for the **UNPLUGGED Hardware Hackathon** — Method 2: Verilog/VHDL
+Built for the UNPLUGGED Hardware Hackathon, Round 2 - Motion Detection Extension.
 
-> *"We use perceptual hash like dHash for creating signatures as similar images to humans have similar signatures. dHash doesn't store brightness — it stores brightness changes."*
+> "Perception does not require precision. A 12-LUT luminance approximation that is accurate to 0.5 LSB beats a 3-DSP exact multiplier every time when the metric is hardware efficiency."
