@@ -1,146 +1,88 @@
 # 🦁 Wildlife Motion Detector 2.0: The Silicon Sentinel 🦁
 
-> A masterclass in synthesizable Verilog. This RTL pipeline detects motion and scene changes between 256x256 RGB frames with ruthless efficiency. We have achieved zero floating-point overhead, zero division latency, and aggressive LUT minimization. 🚀
+> **Project Update:** We have integrated an advanced **Image Enhancement Front-End**. Before the motion analysis begins, the raw 24-bit RGB stream undergoes a rigorous multi-stage cleanup to ensure detection works even in the harshest midnight conditions. 🌑
 
------
+---
 
-## 📑 Table of Contents
+## 🏗️ Architecture: The Enhanced Pipeline
 
-  * [🌟 Overview](https://www.google.com/search?q=%23-overview)
-  * [🏗️ Architecture](https://www.google.com/search?q=%23-architecture)
-  * [🧬 Algorithm Pipeline](https://www.google.com/search?q=%23-algorithm-pipeline)
-  * [🛠️ Module Breakdown](https://www.google.com/search?q=%23-module-breakdown)
-  * [🧠 The LUT-Free Luminance Genius](https://www.google.com/search?q=%23-the-lut-free-luminance-genius)
-  * [⚖️ Dual-Threshold Classification](https://www.google.com/search?q=%23-dual-threshold-classification)
-  * [💎 FPGA Resource Strategy](https://www.google.com/search?q=%23-fpga-resource-strategy)
-  * [📁 File Structure](https://www.google.com/search?q=%23-file-structure)
-  * [🧪 How to Simulate](https://www.google.com/search?q=%23-how-to-simulate)
-  * [💡 Design Decisions](https://www.google.com/search?q=%23-design-decisions)
-  * [🏅 Team](https://www.google.com/search?q=%23-team)
-
------
-
-## 🌟 Overview
-
-Wildlife camera traps are only as good as their efficiency. While standard solutions choke on 24-bit RGB streams, our design thrives. We transform a massive 256x256 pixel flood into a surgical 64-bit perceptual signature. By comparing these "silicon fingerprints" against BRAM-cached history, we distinguish between a flickering leaf and a mountain lion with micro-second precision. 🐾
-
-The entire pipeline is a hardware ballet. It operates at a consistent 1 pixel per cycle, delivering a definitive 3-bit classification at the finish line of every frame. 🏁
-
------
-
-## 🏗️ Architecture
+The system now flows through two major domains: the **Enhancement Domain** (cleaning the signal) and the **Analysis Domain** (generating the fingerprint).
 
 ```text
-+-------------------+     +----------------+     +------------------------------------------+
-|  CAMERA TRAP      |     | PIXEL FIFO     |     |  FPGA (The Artix-7 Powerhouse)           |
-|  256x256 RGB      +---->+  Stream Ready  +---->+  +---------+  +-------+  +-----------+   |
-|  High Resolution  |     |  24-bit Data   |     |  | rgb2gray|->|downsmp|->|   dhash   |   |
-+-------------------+     +----------------+     |  +---------+  +-------+  +-----+-----+   |
-                                                 |         (Low-Latency Path)      |         |
-                                                 |  +-------+  +---------+  +-----v------+  |
-                                                 |  |motion |<-|popcount |<-| comparator |  |
-                                                 |  |detect |  |   64    |  | XOR Logic  |  |
-                                                 |  +---+---+  +---------+  +-----^------+  |
-                                                 |      |         (Real-Time)      |         |
-                                                 |  {3-Bit Result}           [BRAM]          |
-                                                 |   The Verdict          Signature Store    |
-                                                 +------------------------------------------+
+[ 24-bit RGB Stream ]
+       |
+       v
++-----------------------+      +-----------------------+      +-----------------------+
+|  STAGE 1: DUAL-PASS   |      |  STAGE 2: CONTRAST    |      |  STAGE 3: NIGHT       |
+|    MEDIAN FILTER      |----->|      STRETCH          |----->|     VISION LUT        |
+| (Noise Despeckling)   |      |   (Signal Gain)       |      | (Gamma & Rebalance)   |
++-----------------------+      +-----------------------+      +-----------+-----------+
+                                                                          |
+    [ ENHANCED HEX SINK ] <--- (Simulation Output) <----------------------+
+                                                                          |
++-----------------------+      +-----------------------+      +-----------v-----------+
+|  STAGE 6: SIMILARITY  |      |  STAGE 5: SIGNATURE   |      |  STAGE 4: PERCEPTUAL  |
+|      EVALUATOR        |<-----|   DHASH & POPCOUNT    |<-----|     DOWNSAMPLER       |
+|  (Final Verdict)      |      |  (Hamming Distance)   |      |  (256x256 -> 9x8)     |
++-----------------------+      +-----------------------+      +-----------------------+
 ```
 
------
+---
 
-## 🧬 Algorithm Pipeline
+## 🧬 Stage-by-Stage Breakdown
 
-### 1\. Luminance Extraction ⚡
+### 1. Noise Suppression (Dual-Pass Median)
+[cite_start]To handle sensor grain in low light, we utilize a **3x3 Median Filter**[cite: 80]. 
+* [cite_start]**Architecture:** Instead of slow bubble sorts, we use an **ultra-fast Min-Max Sorting Network**[cite: 80, 90].
+* [cite_start]**Dual-Pass:** The R, G, and B channels are processed twice to ensure "salt-and-pepper" noise is completely neutralized before gain is applied[cite: 33, 37].
 
-We strip away the RGB complexity. Every pixel becomes 8-bit grayscale via an integer shift-add approximation. This is pure logic. No multipliers and no DSP blocks are allowed to slow us down.
+### 2. Contrast Stretching (The Signal Booster)
+We apply a combinational contrast stretch to pull details out of the shadows.
+* [cite_start]**Logic:** $Pixel_{out} = (Pixel_{in} - BLACK\_LEVEL) \times GAIN$[cite: 41].
+* [cite_start]**Hardware:** Purely combinational with signed arithmetic and saturation logic to prevent overflow (clamping values between 0-255)[cite: 44, 47].
 
-### 2\. Spatial Subsampling 📉
+### 3. Night Vision & Gamma Correction
+The "Silicon Sentinel" look is achieved through a specialized **Night Vision** module.
+* [cite_start]**Gamma LUT:** Uses a square-root-based Look-Up Table to non-linearly boost dark pixels[cite: 112].
+* [cite_start]**Green Channel Focus:** Channel rebalancing provides that classic night-vision aesthetic while preserving edge detail for the dHash[cite: 129, 130].
 
-The 256x256 frame is elegantly compressed into a 9x8 grid. We utilize bit-slice checks for row selection and shift-add math for column indexing. It is essentially free hardware.
+### 4. Perceptual Downsampling
+[cite_start]The 256x256 image is reduced to a **9x8 grid**[cite: 10].
+* [cite_start]**Efficiency:** We use a "zero hardware multiplier" approach[cite: 12]. 
+* [cite_start]**Math:** Column steps are calculated using bit-shifts: $(idx \ll 4) + (idx \ll 3) + (idx \ll 2)$ to approximate a step of 28.4 pixels[cite: 17, 18].
 
-### 3\. Difference Hash (dHash) 🔑
+### 5. dHash & Hamming Distance
+The downsampled grid is converted into a 64-bit signature. 
+* **XOR Logic:** We compare the current frame's 64-bit hash against the previous frame stored in BRAM.
+* [cite_start]**Popcount:** A 64-bit population count module determines the **Hamming Distance** (the number of bits that changed)[cite: 134, 141].
 
-We compare adjacent pixel pairs across 8 rows. This creates a 64-bit signature that captures the "soul" of the frame's gradients rather than just raw brightness.
+### 6. Similarity Evaluation (The Verdict)
+[cite_start]The Hamming distance is mapped to three distinct states[cite: 141]:
+* [cite_start]**Identical:** Distance = 0[cite: 142].
+* [cite_start]**Similar:** Distance $\leq$ Threshold (ignoring minor noise/lighting shifts)[cite: 143].
+* [cite_start]**Different:** Distance $>$ Threshold (Motion Detected!)[cite: 144].
 
-### 4\. XOR and Hamming Distance 🥊
+---
 
-The new signature meets its predecessor in a 64-bit XOR battle. The resulting Hamming distance tells us exactly how much the scene has evolved.
+## 🧪 Simulation & Validation
 
-### 5\. Dual-Threshold Classification ⚖️
+[cite_start]Our `tb_top.v` handles the heavy lifting of verifying this complex chain[cite: 145].
 
-We do not just detect change. We interpret it. Two configurable thresholds separate the noise from the signal, categorizing the world into "Static," "Motion," or "New Scene."
+1.  [cite_start]**File Loading:** The testbench reads `frame_N.hex` into memory[cite: 157, 158].
+2.  [cite_start]**Streaming:** Pixels flow through the Enhancer and the Analysis modules at 100MHz[cite: 150].
+3.  [cite_start]**Hex Sink:** The `hex_writer` module captures the **enhanced** RGB pixels and writes them back to `output_N.hex` so you can visually verify the night-vision quality[cite: 1, 152].
+4.  [cite_start]**Automatic Reset:** The testbench issues a critical reset pulse between frames to clear line buffers and ensure clean starts for back-to-back processing[cite: 168].
 
------
+---
 
-## 🧠 The LUT-Free Luminance Genius
+## 💡 Key Optimization Decisions
 
-Standard designs use division for averaging. That is a resource disaster. Our architecture treats coefficients as an art form. We decompose weights into sums of powers of two to maintain the integrity of the ITU-R BT.601 formula:
-
-$$Y = \frac{77R + 150G + 29B}{256}$$
-
-### The Breakdown:
-
-  * **Red (77):** $64 + 8 + 4 + 1$ (4 shifts and 3 adders)
-  * **Green (150):** $128 + 16 + 4 + 2$ (4 shifts and 3 adders)
-  * **Blue (29):** $16 + 8 + 4 + 1$ (4 shifts and 3 adders)
-
-The final division is just a wire truncation. We achieve near-perfect accuracy while consuming only 12 to 16 LUTs. This is how you win on hardware. 🏆
-
------
-
-## ⚖️ Dual-Threshold Classification
-
-One threshold is a guess. Two thresholds are a strategy. This allows the camera trap to ignore the "noise" of wind and focus on the "signal" of the subject.
-
-| Threshold | Value | Detection Profile |
+| Feature | Hardware Implementation | Benefit |
 | :--- | :--- | :--- |
-| **Local** | 10 | Filters out lighting flickers and minor leaf tremors. |
-| **Scene** | 30 | Identifies major transitions like an animal entering the frame. |
-
------
-
-## 💎 FPGA Resource Strategy
-
-  * **BRAM Superiority:** We refuse to waste flip-flops. We infer Block RAM for signature storage. This keeps the routing fabric clean and the LUT count low. 💾
-  * **Zero-Cost Comparisons:** Our row selection uses bit-slicing logic ($row\_cnt[4:0] == 0$). In the world of synthesis, these are just wires. 🧶
-  * **Unrolled Adder Trees:** Our popcount logic uses a balanced adder tree. It provides logarithmic gate delay, making it significantly faster than sequential counters. ⚡
-
------
-
-## 🧪 How to Simulate
-
-### The Toolkit 🛠️
-
-  * **Icarus Verilog:** The engine.
-  * **GTKWave:** The eyes.
-
-### Run the Gauntlet 🏃
-
-```bash
-iverilog -o silicon_sim \
-    motion_top.v rgb_to_gray.v image_downsample.v \
-    dhash.v comparator.v popcount64.v \
-    motion_detect.v tb_motion_top.v
-
-vvp silicon_sim
-```
-
------
-
-## 💡 Design Decisions
-
-| The Problem | Our Elegant Solution |
-| :--- | :--- |
-| **High LUT Usage** | Replaced all multipliers with shift-add trees. |
-| **Memory Bottlenecks** | Used dHash signatures to reduce 153KB frames to 64 bits. |
-| **Logic Congestion** | Implemented BRAM inference to free up the fabric. |
-| **Rigid Detection** | Provided runtime thresholds for field calibration. |
-
------
-
-## 🏅 Team
+| **Median Filter** | [cite_start]3-Element Sort3 Functions [cite: 91] | Massive reduction in logic depth. |
+| **Luminance** | [cite_start]Shift-Add $(R \gg 2) + (G \gg 1) + (B \gg 3)$ [cite: 138] | Zero-multiplier grayscale. |
+| **Gamma LUT** | [cite_start]Distributed ROM Style [cite: 112] | High-speed intensity mapping. |
+| **Downsampling** | [cite_start]Bit-slice row checks ($row\_cnt[4:0]$) [cite: 16] | No comparators needed for row strides. |
 
 **Team: Friendly State Machines** 🤖
-
-This project was forged for the UNPLUGGED Hardware Hackathon, Round 2. We believe that perception does not require precision. A cleverly optimized 12-LUT approximation will outperform a 3-DSP exact multiplier every single time. We don't just write code. We orchestrate silicon. 🎻
+*Round 3: Optimized for the Artix-7 Fabric.*
